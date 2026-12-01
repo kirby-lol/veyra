@@ -173,6 +173,56 @@ local function new(className, props, parent)
 	return object
 end
 
+-- True when the object and everything above it is actually showing
+local function isShown(object)
+	local node = object
+	while node and node ~= game do
+		if node:IsA("GuiObject") and not node.Visible then
+			return false
+		end
+		if node:IsA("ScreenGui") and not node.Enabled then
+			return false
+		end
+		node = node.Parent
+	end
+	return node == game
+end
+
+-- Mouse-wheel scrolling for a ScrollingFrame. Roblox only scrolls natively when
+-- nothing "active" (buttons, sliders) is under the cursor, which made the cards
+-- feel dead. This watches the wheel itself: if the frame did not move on its own,
+-- it moves it. `blocker` is a frame (the popup overlay) that, while it has children,
+-- owns the wheel instead.
+local function bindWheel(scroller, blocker, step)
+	step = step or 64
+	return UserInputService.InputChanged:Connect(function(input)
+		if input.UserInputType ~= Enum.UserInputType.MouseWheel then
+			return
+		end
+		if not scroller.Parent or not isShown(scroller) then
+			return
+		end
+		if blocker and #blocker:GetChildren() > 0 and not scroller:IsDescendantOf(blocker) then
+			return
+		end
+		local mouse = UserInputService:GetMouseLocation() - GuiService:GetGuiInset()
+		local position, size = scroller.AbsolutePosition, scroller.AbsoluteSize
+		if mouse.X < position.X or mouse.X > position.X + size.X
+			or mouse.Y < position.Y or mouse.Y > position.Y + size.Y then
+			return
+		end
+		local before = scroller.CanvasPosition.Y
+		local direction = -input.Position.Z
+		task.delay(0.03, function()
+			if not scroller.Parent or scroller.CanvasPosition.Y ~= before then
+				return -- it already scrolled on its own
+			end
+			local maxY = math.max(0, scroller.AbsoluteCanvasSize.Y - scroller.AbsoluteWindowSize.Y)
+			scroller.CanvasPosition = Vector2.new(0, math.clamp(before + direction * step, 0, maxY))
+		end)
+	end)
+end
+
 local function round(object, radius)
 	local corner = Instance.new("UICorner")
 	corner.CornerRadius = UDim.new(0, radius)
@@ -882,6 +932,7 @@ function Rewind.CreateWindow(a, b)
 		ZIndex = 2,
 	}, railItems)
 	self.RailScroll = railScroll
+	railScroll.Active = true
 
 	local indicator = new("Frame", {
 		Name = "Indicator",
@@ -1210,6 +1261,7 @@ function Rewind.CreateWindow(a, b)
 		table.insert(self.Connections, connection)
 		return connection
 	end
+	track(bindWheel(self.RailScroll, self.Overlay, 48))
 	track(UserInputService.InputBegan:Connect(function(input, processed)
 		if processed then
 			return
@@ -2324,8 +2376,10 @@ function Tab:GetScroller(column)
 		ScrollingDirection = Enum.ScrollingDirection.Y,
 		ElasticBehavior = Enum.ElasticBehavior.Never,
 		VerticalScrollBarInset = Enum.ScrollBarInset.None,
+		Active = true,
 	}, self.Page)
 	scrollers[column] = scroller
+	self.Window:Track(bindWheel(scroller, self.Window.Overlay))
 	return scroller
 end
 
@@ -3069,6 +3123,12 @@ function Section:Dropdown(title, subtitle, options)
 		end)
 
 		local popupW = 220
+		local ROW_H_OPT = 36
+		local MAX_ROWS = 7 -- the list scrolls after this many rows
+		local searchable = options.Search
+		if searchable == nil then
+			searchable = #list > 6
+		end
 		local targetX = (anchor.X - base.X + size.X) / scale - popupW
 		local targetY = (anchor.Y - base.Y) / scale + size.Y / scale + 6
 
@@ -3080,6 +3140,7 @@ function Section:Dropdown(title, subtitle, options)
 			BorderSizePixel = 0,
 			GroupTransparency = 1,
 			ZIndex = 402,
+			Active = true, -- clicks on the popup must not reach the closer behind it
 		}, overlay)
 		round(popup, 16)
 		outline(popup, 0.86, 1)
@@ -3122,7 +3183,77 @@ function Section:Dropdown(title, subtitle, options)
 			ZIndex = 404,
 		})
 
+		-- search box (only for longer lists, or when Search = true)
+		local searchBox
+		if searchable then
+			local searchWrap = new("Frame", {
+				Size = UDim2.new(1, 0, 0, 34),
+				LayoutOrder = 1,
+				BackgroundTransparency = 1,
+				ZIndex = 403,
+			}, popup)
+			local field = new("Frame", {
+				Position = UDim2.fromOffset(4, 0),
+				Size = UDim2.new(1, -8, 0, 28),
+				BackgroundColor3 = Theme.chip,
+				BackgroundTransparency = 0.2,
+				BorderSizePixel = 0,
+				ZIndex = 404,
+			}, searchWrap)
+			round(field, 9)
+			outline(field, 0.9, 1)
+			searchBox = new("TextBox", {
+				BackgroundTransparency = 1,
+				Position = UDim2.fromOffset(10, 0),
+				Size = UDim2.new(1, -20, 1, 0),
+				FontFace = fontFace("normal"),
+				TextSize = 12,
+				TextColor3 = Theme.text,
+				PlaceholderText = "Search...",
+				PlaceholderColor3 = Theme.faint,
+				Text = "",
+				TextXAlignment = Enum.TextXAlignment.Left,
+				ClearTextOnFocus = false,
+				ZIndex = 405,
+			}, field)
+		end
+
+		-- the options live in a scroller that stops growing at MAX_ROWS rows
+		local listFrame = new("ScrollingFrame", {
+			Size = UDim2.new(1, 0, 0, 0),
+			LayoutOrder = 2,
+			BackgroundTransparency = 1,
+			BorderSizePixel = 0,
+			ScrollBarThickness = 3,
+			ScrollBarImageColor3 = Theme.faint,
+			ScrollBarImageTransparency = 0.4,
+			CanvasSize = UDim2.fromOffset(0, 0),
+			AutomaticCanvasSize = Enum.AutomaticSize.Y,
+			ScrollingDirection = Enum.ScrollingDirection.Y,
+			ElasticBehavior = Enum.ElasticBehavior.Never,
+			VerticalScrollBarInset = Enum.ScrollBarInset.None,
+			Active = true,
+			ZIndex = 403,
+		}, popup)
+		new("UIListLayout", { Padding = UDim.new(0, 0), SortOrder = Enum.SortOrder.LayoutOrder, Parent = listFrame })
+		local wheel = bindWheel(listFrame, overlay, ROW_H_OPT * 2)
+		listFrame.Destroying:Connect(function()
+			wheel:Disconnect()
+		end)
+
+		local emptyLabel = label(listFrame, {
+			Text = "No matches",
+			TextSize = 12,
+			TextColor3 = Theme.muted,
+			TextXAlignment = Enum.TextXAlignment.Center,
+			Size = UDim2.new(1, 0, 0, ROW_H_OPT),
+			LayoutOrder = 100000,
+			Visible = false,
+			ZIndex = 404,
+		})
+
 		local boxes = {}
+		local optionButtons = {}
 		local function styleBox(item, animate)
 			local entry = boxes[item]
 			local on
@@ -3141,22 +3272,40 @@ function Section:Dropdown(title, subtitle, options)
 			entry.check.Visible = on
 		end
 
+		-- shows only the options that match the search and sizes the list to fit
+		local function applyFilter()
+			local query = searchBox and string.lower(searchBox.Text) or ""
+			local shown = 0
+			for _, entry in ipairs(optionButtons) do
+				local match = query == "" or string.find(string.lower(tostring(entry.item)), query, 1, true) ~= nil
+				entry.button.Visible = match
+				if match then
+					shown = shown + 1
+				end
+			end
+			emptyLabel.Visible = shown == 0
+			local rows = math.max(1, shown)
+			listFrame.Size = UDim2.new(1, 0, 0, math.min(rows, MAX_ROWS) * ROW_H_OPT)
+			listFrame.CanvasPosition = Vector2.new(0, 0)
+		end
+
 		for index, item in ipairs(list) do
 			local option = new("TextButton", {
-				Size = UDim2.new(1, 0, 0, 36),
+				Size = UDim2.new(1, 0, 0, ROW_H_OPT),
 				LayoutOrder = index,
 				BackgroundColor3 = Theme.chip,
 				BackgroundTransparency = 1,
 				Text = "",
 				AutoButtonColor = false,
 				ZIndex = 403,
-			}, popup)
+			}, listFrame)
 			round(option, 10)
 			label(option, {
 				Text = tostring(item),
 				TextSize = 12,
 				Position = UDim2.fromOffset(10, 0),
 				Size = UDim2.new(1, -50, 1, 0),
+				TextTruncate = Enum.TextTruncate.AtEnd,
 				ZIndex = 404,
 			})
 
@@ -3175,6 +3324,7 @@ function Section:Dropdown(title, subtitle, options)
 			local check = drawCheck(box, Theme.knobOn)
 			check.Position = UDim2.fromOffset(2, 2)
 			boxes[item] = { box = box, stroke = stroke, check = check }
+			table.insert(optionButtons, { item = item, button = option })
 			styleBox(item, false)
 
 			option.MouseEnter:Connect(function()
@@ -3201,6 +3351,22 @@ function Section:Dropdown(title, subtitle, options)
 					end
 				end
 			end)
+		end
+
+		if searchBox then
+			searchBox:GetPropertyChangedSignal("Text"):Connect(applyFilter)
+		end
+		applyFilter()
+
+		-- keep the popup on screen: if it would run off the bottom, open it upward
+		local totalH = 4 + 34 + (searchable and 34 or 0) + listFrame.Size.Y.Offset + 6
+		local screenH = window.Gui and window.Gui.AbsoluteSize.Y or 0
+		if screenH > 0 then
+			local limit = (screenH - base.Y) / scale - 8
+			if targetY + totalH > limit then
+				local above = (anchor.Y - base.Y) / scale - totalH - 6
+				targetY = math.max(8, above)
+			end
 		end
 
 		TweenService:Create(popup, TweenInfo.new(0.2, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
