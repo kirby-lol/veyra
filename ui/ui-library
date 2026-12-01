@@ -188,41 +188,6 @@ local function isShown(object)
 	return node == game
 end
 
--- Mouse-wheel scrolling for a ScrollingFrame. Roblox only scrolls natively when
--- nothing "active" (buttons, sliders) is under the cursor, which made the cards
--- feel dead. This watches the wheel itself: if the frame did not move on its own,
--- it moves it. `blocker` is a frame (the popup overlay) that, while it has children,
--- owns the wheel instead.
-local function bindWheel(scroller, blocker, step)
-	step = step or 64
-	return UserInputService.InputChanged:Connect(function(input)
-		if input.UserInputType ~= Enum.UserInputType.MouseWheel then
-			return
-		end
-		if not scroller.Parent or not isShown(scroller) then
-			return
-		end
-		if blocker and #blocker:GetChildren() > 0 and not scroller:IsDescendantOf(blocker) then
-			return
-		end
-		local mouse = UserInputService:GetMouseLocation() - GuiService:GetGuiInset()
-		local position, size = scroller.AbsolutePosition, scroller.AbsoluteSize
-		if mouse.X < position.X or mouse.X > position.X + size.X
-			or mouse.Y < position.Y or mouse.Y > position.Y + size.Y then
-			return
-		end
-		local before = scroller.CanvasPosition.Y
-		local direction = -input.Position.Z
-		task.delay(0.03, function()
-			if not scroller.Parent or scroller.CanvasPosition.Y ~= before then
-				return -- it already scrolled on its own
-			end
-			local maxY = math.max(0, scroller.AbsoluteCanvasSize.Y - scroller.AbsoluteWindowSize.Y)
-			scroller.CanvasPosition = Vector2.new(0, math.clamp(before + direction * step, 0, maxY))
-		end)
-	end)
-end
-
 local function round(object, radius)
 	local corner = Instance.new("UICorner")
 	corner.CornerRadius = UDim.new(0, radius)
@@ -273,6 +238,171 @@ local function label(parent, props)
 	end
 	defaults.Mono = nil
 	return new("TextLabel", defaults, parent)
+end
+
+-- A scroll area that does not depend on Roblox's ScrollingFrame (which stops
+-- scrolling whenever a button or slider is under the cursor). `Clip` is the visible
+-- window, `Content` is the frame you put things in; the library moves it with the
+-- mouse wheel or the thumb on the right edge.
+--   scroller:Refresh(contentHeight)  - tell it how tall the content is (in UI units)
+--   scroller:ScrollTo(offset) / :ScrollIntoView(top, bottom)
+-- opts: Blocker (a frame, or a function returning one; while it has children the
+-- wheel belongs to it), Step (pixels per wheel notch), Thumb (false hides the thumb)
+local function newScroller(window, parent, props, opts)
+	opts = opts or {}
+	local step = opts.Step or 56
+	local clip = new("Frame", {
+		Name = props.Name or "Scroller",
+		Position = props.Position,
+		Size = props.Size,
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		ClipsDescendants = true,
+		ZIndex = props.ZIndex or 1,
+	}, parent)
+	local content = new("Frame", {
+		Name = "Content",
+		Size = UDim2.new(1, 0, 0, 0),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		ZIndex = props.ZIndex or 1,
+	}, clip)
+	local thumb = new("TextButton", {
+		Name = "Thumb",
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.new(1, 0, 0, 0),
+		Size = UDim2.fromOffset(4, 20),
+		BackgroundColor3 = Theme.faint,
+		BackgroundTransparency = 0.4,
+		BorderSizePixel = 0,
+		Text = "",
+		AutoButtonColor = false,
+		Visible = false,
+		ZIndex = (props.ZIndex or 1) + 20,
+	}, clip)
+	round(thumb, 2)
+
+	local scroller = { Clip = clip, Content = content, Offset = 0, ContentHeight = 0 }
+
+	local function uiScale()
+		local object = window and window.ScaleObject
+		return object and object.Scale or 1
+	end
+	local function viewHeight()
+		return clip.AbsoluteSize.Y / uiScale()
+	end
+	local function maxOffset()
+		return math.max(0, scroller.ContentHeight - viewHeight())
+	end
+
+	local function layout()
+		local view = viewHeight()
+		local maxO = maxOffset()
+		scroller.Offset = math.clamp(scroller.Offset, 0, maxO)
+		content.Position = UDim2.fromOffset(0, -scroller.Offset)
+		content.Size = UDim2.new(1, 0, 0, scroller.ContentHeight)
+		if maxO <= 0 or opts.Thumb == false or view <= 0 then
+			thumb.Visible = false
+			return
+		end
+		local thumbH = math.max(24, view * view / scroller.ContentHeight)
+		local travel = view - thumbH
+		thumb.Visible = true
+		thumb.Size = UDim2.fromOffset(4, thumbH)
+		thumb.Position = UDim2.new(1, 0, 0, travel * (scroller.Offset / maxO))
+	end
+
+	function scroller:Refresh(contentHeight)
+		if contentHeight then
+			self.ContentHeight = contentHeight
+		end
+		layout()
+	end
+	function scroller:ScrollTo(offset)
+		self.Offset = offset
+		layout()
+	end
+	function scroller:ScrollBy(delta)
+		self.Offset = self.Offset + delta
+		layout()
+	end
+	function scroller:ScrollIntoView(top, bottom)
+		local view = viewHeight()
+		if top < self.Offset then
+			self.Offset = top
+		elseif bottom > self.Offset + view then
+			self.Offset = bottom - view
+		end
+		layout()
+	end
+
+	clip:GetPropertyChangedSignal("AbsoluteSize"):Connect(layout)
+
+	-- mouse wheel / trackpad: only while the cursor is over this scroller
+	local function mouseInside()
+		local mouse = UserInputService:GetMouseLocation()
+		local position, size = clip.AbsolutePosition, clip.AbsoluteSize
+		local inset = GuiService:GetGuiInset()
+		for _, point in ipairs({ mouse, mouse - inset }) do
+			if point.X >= position.X and point.X <= position.X + size.X
+				and point.Y >= position.Y and point.Y <= position.Y + size.Y then
+				return true
+			end
+		end
+		return false
+	end
+	local wheel = UserInputService.InputChanged:Connect(function(input)
+		if input.UserInputType ~= Enum.UserInputType.MouseWheel then
+			return
+		end
+		if not isShown(clip) or maxOffset() <= 0 then
+			return
+		end
+		local blocker = opts.Blocker
+		if type(blocker) == "function" then
+			blocker = blocker()
+		end
+		if blocker and #blocker:GetChildren() > 0 and not clip:IsDescendantOf(blocker) then
+			return
+		end
+		if mouseInside() then
+			scroller:ScrollBy(-input.Position.Z * step)
+		end
+	end)
+
+	-- dragging the thumb
+	thumb.InputBegan:Connect(function(input)
+		if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then
+			return
+		end
+		local startY = UserInputService:GetMouseLocation().Y
+		local startOffset = scroller.Offset
+		local moveConn, endConn
+		local function stop()
+			if moveConn then moveConn:Disconnect() end
+			if endConn then endConn:Disconnect() end
+		end
+		moveConn = UserInputService.InputChanged:Connect(function(change)
+			if change.UserInputType ~= Enum.UserInputType.MouseMovement and change.UserInputType ~= Enum.UserInputType.Touch then
+				return
+			end
+			local view = viewHeight()
+			local thumbH = math.max(24, view * view / math.max(1, scroller.ContentHeight))
+			local travel = math.max(1, view - thumbH)
+			local dy = (UserInputService:GetMouseLocation().Y - startY) / uiScale()
+			scroller:ScrollTo(startOffset + dy * maxOffset() / travel)
+		end)
+		endConn = UserInputService.InputEnded:Connect(function(done)
+			if done.UserInputType == Enum.UserInputType.MouseButton1 or done.UserInputType == Enum.UserInputType.Touch then
+				stop()
+			end
+		end)
+	end)
+
+	clip.Destroying:Connect(function()
+		wheel:Disconnect()
+	end)
+	return scroller
 end
 
 local DEFAULT_TWEEN = TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
@@ -920,19 +1050,15 @@ function Rewind.CreateWindow(a, b)
 
 	-- Unpinned tabs live in a scroller so a long list of tabs scrolls instead of
 	-- running off the bottom. Pinned entries (Settings) stay in `railItems`.
-	local railScroll = new("ScrollingFrame", {
+	local railScrollObj = newScroller(self, railItems, {
 		Name = "TabScroll",
+		Position = UDim2.fromOffset(0, 0),
 		Size = UDim2.new(1, 0, 1, -(metrics.item + 36)),
-		BackgroundTransparency = 1,
-		BorderSizePixel = 0,
-		ScrollBarThickness = 0,
-		CanvasSize = UDim2.fromOffset(0, 0),
-		ScrollingDirection = Enum.ScrollingDirection.Y,
-		ElasticBehavior = Enum.ElasticBehavior.Never,
 		ZIndex = 2,
-	}, railItems)
-	self.RailScroll = railScroll
-	railScroll.Active = true
+	}, { Step = 48, Thumb = false, Blocker = function() return self.Overlay end })
+	self.RailScrollObj = railScrollObj
+	self.RailScroll = railScrollObj.Clip
+	self.RailContent = railScrollObj.Content
 
 	local indicator = new("Frame", {
 		Name = "Indicator",
@@ -941,7 +1067,7 @@ function Rewind.CreateWindow(a, b)
 		BackgroundColor3 = Theme.accent,
 		BorderSizePixel = 0,
 		ZIndex = 4,
-	}, railScroll)
+	}, self.RailContent)
 	round(indicator, 2)
 	self.Indicator = indicator
 
@@ -1261,7 +1387,6 @@ function Rewind.CreateWindow(a, b)
 		table.insert(self.Connections, connection)
 		return connection
 	end
-	track(bindWheel(self.RailScroll, self.Overlay, 48))
 	track(UserInputService.InputBegan:Connect(function(input, processed)
 		if processed then
 			return
@@ -1425,7 +1550,7 @@ function Window:UpdateIndicator(animate)
 	for _, entry in ipairs(self.RailEntries or {}) do
 		if entry.name == self.ActiveRail then
 			local goal = UDim2.fromOffset(1, self:RailEntryY(entry) + (m.item - 17) / 2)
-			local host = entry.pinned and self.RailItems or self.RailScroll
+			local host = entry.pinned and self.RailItems or self.RailContent
 			if self.Indicator.Parent ~= host then
 				self.Indicator.Parent = host
 				animate = false
@@ -1475,7 +1600,7 @@ function Window:UpdateRailCanvas()
 	end
 	local m = self:RailMetrics()
 	local slots = self.RailSlot or 0
-	self.RailScroll.CanvasSize = UDim2.fromOffset(0, 14 + slots * m.step + 14)
+	self.RailScrollObj:Refresh(14 + slots * m.step + 14)
 end
 
 function Window:SetCompact(value)
@@ -1501,7 +1626,7 @@ function Window:AddRailItem(icon, name, onClick, pinned)
 		Text = "",
 		AutoButtonColor = false,
 		ZIndex = 3,
-	}, pinned and self.RailItems or self.RailScroll)
+	}, pinned and self.RailItems or self.RailContent)
 	round(item, 13)
 	local itemGrain = grain(item, 13, 0.86)
 	itemGrain.Visible = false
@@ -1589,22 +1714,14 @@ end
 
 -- Scrolls the tab rail just enough to bring a tab into view
 function Window:ScrollRailTo(name)
-	local scroll = self.RailScroll
-	if not scroll then
+	if not self.RailScrollObj then
 		return
 	end
 	local m = self:RailMetrics()
 	for _, entry in ipairs(self.RailEntries or {}) do
 		if entry.name == name and not entry.pinned then
 			local top = self:RailEntryY(entry) - 8
-			local bottom = top + m.item + 16
-			local view = scroll.AbsoluteWindowSize.Y
-			local current = scroll.CanvasPosition.Y
-			if top < current then
-				scroll.CanvasPosition = Vector2.new(0, math.max(0, top))
-			elseif view > 0 and bottom > current + view then
-				scroll.CanvasPosition = Vector2.new(0, bottom - view)
-			end
+			self.RailScrollObj:ScrollIntoView(top, top + m.item + 16)
 		end
 	end
 end
@@ -2353,7 +2470,7 @@ function Tab:GetScroller(column)
 		return nil
 	end
 	if scrollers[column] then
-		return scrollers[column]
+		return scrollers[column].Content
 	end
 	local position, size
 	if column == 1 then
@@ -2363,27 +2480,17 @@ function Tab:GetScroller(column)
 		position = UDim2.new(0.5, -13, 0, SCROLL_TOP)
 		size = UDim2.new(0.5, 10, 1, -SCROLL_TOP)
 	end
-	local scroller = new("ScrollingFrame", {
+	local window = self.Window
+	local scroller = newScroller(window, self.Page, {
 		Name = "Column" .. column,
 		Position = position,
 		Size = size,
-		BackgroundTransparency = 1,
-		BorderSizePixel = 0,
-		ScrollBarThickness = 3,
-		ScrollBarImageColor3 = Theme.faint,
-		ScrollBarImageTransparency = 0.4,
-		CanvasSize = UDim2.fromOffset(0, 0),
-		ScrollingDirection = Enum.ScrollingDirection.Y,
-		ElasticBehavior = Enum.ElasticBehavior.Never,
-		VerticalScrollBarInset = Enum.ScrollBarInset.None,
-		Active = true,
-	}, self.Page)
+	}, { Blocker = function() return window.Overlay end })
 	scrollers[column] = scroller
-	self.Window:Track(bindWheel(scroller, self.Window.Overlay))
-	return scroller
+	return scroller.Content
 end
 
--- Sizes a column's canvas to the cards inside it
+-- Tells a column's scroller how tall its cards are
 function Tab:UpdateCanvas(column)
 	local scroller = self.Scrollers and self.Scrollers[column]
 	if not scroller then
@@ -2391,11 +2498,11 @@ function Tab:UpdateCanvas(column)
 	end
 	local bottom = 0
 	for _, section in ipairs(self.Sections) do
-		if section.Scroller == scroller then
+		if section.Scroller == scroller.Content then
 			bottom = math.max(bottom, section.Card.Position.Y.Offset + section.Height)
 		end
 	end
-	scroller.CanvasSize = UDim2.fromOffset(0, bottom + 14)
+	scroller:Refresh(bottom + 14)
 end
 
 function Tab:SidebarTitle(text)
@@ -3219,27 +3326,14 @@ function Section:Dropdown(title, subtitle, options)
 		end
 
 		-- the options live in a scroller that stops growing at MAX_ROWS rows
-		local listFrame = new("ScrollingFrame", {
-			Size = UDim2.new(1, 0, 0, 0),
-			LayoutOrder = 2,
-			BackgroundTransparency = 1,
-			BorderSizePixel = 0,
-			ScrollBarThickness = 3,
-			ScrollBarImageColor3 = Theme.faint,
-			ScrollBarImageTransparency = 0.4,
-			CanvasSize = UDim2.fromOffset(0, 0),
-			AutomaticCanvasSize = Enum.AutomaticSize.Y,
-			ScrollingDirection = Enum.ScrollingDirection.Y,
-			ElasticBehavior = Enum.ElasticBehavior.Never,
-			VerticalScrollBarInset = Enum.ScrollBarInset.None,
-			Active = true,
+		local listScroller = newScroller(window, popup, {
+			Name = "List",
+			Size = UDim2.new(1, 0, 0, ROW_H_OPT),
 			ZIndex = 403,
-		}, popup)
+		}, { Step = ROW_H_OPT * 2, Blocker = overlay })
+		local listFrame = listScroller.Content
+		listScroller.Clip.LayoutOrder = 2
 		new("UIListLayout", { Padding = UDim.new(0, 0), SortOrder = Enum.SortOrder.LayoutOrder, Parent = listFrame })
-		local wheel = bindWheel(listFrame, overlay, ROW_H_OPT * 2)
-		listFrame.Destroying:Connect(function()
-			wheel:Disconnect()
-		end)
 
 		local emptyLabel = label(listFrame, {
 			Text = "No matches",
@@ -3285,8 +3379,9 @@ function Section:Dropdown(title, subtitle, options)
 			end
 			emptyLabel.Visible = shown == 0
 			local rows = math.max(1, shown)
-			listFrame.Size = UDim2.new(1, 0, 0, math.min(rows, MAX_ROWS) * ROW_H_OPT)
-			listFrame.CanvasPosition = Vector2.new(0, 0)
+			listScroller.Clip.Size = UDim2.new(1, 0, 0, math.min(rows, MAX_ROWS) * ROW_H_OPT)
+			listScroller:ScrollTo(0)
+			listScroller:Refresh(rows * ROW_H_OPT)
 		end
 
 		for index, item in ipairs(list) do
@@ -3359,7 +3454,7 @@ function Section:Dropdown(title, subtitle, options)
 		applyFilter()
 
 		-- keep the popup on screen: if it would run off the bottom, open it upward
-		local totalH = 4 + 34 + (searchable and 34 or 0) + listFrame.Size.Y.Offset + 6
+		local totalH = 4 + 34 + (searchable and 34 or 0) + listScroller.Clip.Size.Y.Offset + 6
 		local screenH = window.Gui and window.Gui.AbsoluteSize.Y or 0
 		if screenH > 0 then
 			local limit = (screenH - base.Y) / scale - 8
